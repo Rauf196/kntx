@@ -42,7 +42,7 @@ Every listener picks its own mode, routes, and backend pool, in one process.
 | **L4 forwarding** | `splice(2)` zero-copy with a pooled pipe allocator and `TCP_CORK` batching; vectored and userspace paths as alternatives |
 | **L7 HTTP/1.1** | parse, route, header injection, chunked and Content-Length pass-through, 100-continue, keep-alive both sides, WebSocket tunneling |
 | **Routing** | host, path prefix, method, SNI matchers composed per route; first match wins; wildcards (`*.example.com`) |
-| **Load balancing** | round-robin, least-connections, weighted, consistent hash on client IP or a header; weights live-reloadable, so `weight = 0` drains a backend without a restart |
+| **Load balancing** | round-robin, least-connections, power of two choices, weighted, consistent hash on client IP or a header; weights live-reloadable, so `weight = 0` drains a backend without a restart |
 | **TLS** | rustls termination with multi-cert SNI, or SNI-routed passthrough where kntx holds no cert |
 | **Resilience** | per-backend circuit breakers, active TCP probes, passive failure tracking, connect retries with failover |
 | **Rate limiting** | GCRA on a lock-free set-associative cache; named zones attached per listener or per route |
@@ -354,6 +354,30 @@ Weighted's 0.43ms p50 beside a 98ms p99 is bimodal: 90% goes to the healthy back
 queues behind the cap. It also needed the 9:1 ratio known in advance, which least_conn measured at
 runtime.
 
+### Power of two choices
+
+`cargo bench --bench balancer` - criterion, i7-8550U on AC, all backends idle, ranges over two runs.
+
+| backends | round_robin | least_conn | p2c |
+|---:|---:|---:|---:|
+| 2 | 46-51 ns | 49-54 ns | 70-78 ns |
+| 8 | 46-51 ns | 60-66 ns | 75-79 ns |
+| 32 | 47-51 ns | 149-154 ns | 70-78 ns |
+
+least_conn's scan grows with the pool, p2c's two samples do not. At 32 backends p2c saves 75-80 ns per
+selection, which is small next to a proxied request. At 8 and below least_conn is faster and exact,
+so it stays the recommendation for small pools. The 8-thread runs swung up to 40% between identical
+runs and do not separate the two.
+
+A dead backend reads zero in-flight, so both strategies peek circuit state before letting a backend
+win on load, and p2c redraws a dead sample instead of comparing against it. Live, with three backends,
+one sleeping 200 ms and one killed, 20 connections:
+
+| strategy | before | after | slow backend's share before / after |
+|---|---:|---:|---:|
+| least_conn | 225 RPS | 2,451 RPS | 44% / 2.0% |
+| p2c | 296 RPS | 2,778 RPS | 33% / 1.7% |
+
 ### Consistent hash
 
 `cargo bench --bench balancer` - criterion, i7-8550U on AC, a different client IP per selection.
@@ -385,13 +409,15 @@ all of them to the new backend. Killing one moved exactly its 82 keys and failed
 - **No HTTP pipelining.** Next request is read after the previous response completes.
 - **PROXY protocol is ingress only.** On `l4` and `tls-passthrough` there is no way to tell the
   backend the client address; use an L7 listener if it needs one.
-- **No session affinity.** No consistent hashing or sticky sessions yet.
+- **Affinity is hash-based only.** The key must already be the client IP or a request header. kntx
+  does not insert a cookie of its own (HAProxy `cookie ... insert`, nginx `sticky`), and a request
+  whose header is missing loses affinity.
 - **Linux only.** `splice(2)` and `SO_LINGER` handling are Linux-specific.
 
 ## Development
 
 ```bash
-cargo test                                  # 625 tests
+cargo test                                  # 679 tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo deny check                            # advisories, licenses, sources
@@ -402,7 +428,7 @@ CI runs fmt, clippy and tests on stable, plus `cargo-deny`.
 
 ## Roadmap
 
-Consistent hashing for session affinity, then OpenTelemetry span emission with Prometheus exemplars.
+OpenTelemetry span emission with Prometheus exemplars, then pprof and access log formats.
 
 Longer term kntx targets programmable proxy logic, the space Cloudflare Workers and Envoy filters
 occupy, with the priority order inverted: performance first. The `Matcher` and `Router` traits are

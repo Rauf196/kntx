@@ -305,6 +305,9 @@ pub enum BalancerStrategy {
     /// fewest in-flight connections wins. suits long-lived L4 connections and
     /// backends with uneven per-request cost, where rotation alone drifts.
     LeastConn,
+    /// lighter of two sampled backends. near least_conn balance without the
+    /// O(n) scan.
+    P2c,
     /// smooth weighted round-robin over per-backend `weight`.
     Weighted,
     /// consistent hash on `hash_key`, so a key keeps its backend.
@@ -2777,6 +2780,7 @@ mod tests {
         for (text, expected) in [
             ("round_robin", BalancerStrategy::RoundRobin),
             ("least_conn", BalancerStrategy::LeastConn),
+            ("p2c", BalancerStrategy::P2c),
             ("weighted", BalancerStrategy::Weighted),
             ("hash", BalancerStrategy::Hash),
         ] {

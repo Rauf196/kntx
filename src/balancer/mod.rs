@@ -10,6 +10,9 @@ use crate::util::{CacheLinePadded, intern_label};
 
 pub mod ring;
 
+/// random draws per p2c sample before walking. a healthy pool needs one.
+const P2C_DRAWS: usize = 4;
+
 /// backend selection for one pool.
 ///
 /// enum rather than `Arc<dyn Balancer>`: the set is closed and selection is
@@ -80,6 +83,7 @@ impl RoundRobin {
         match self.strategy {
             BalancerStrategy::RoundRobin => self.pick_round_robin(&backends, recovery_timeout),
             BalancerStrategy::LeastConn => self.pick_least_conn(&backends, recovery_timeout),
+            BalancerStrategy::P2c => self.pick_p2c(&backends, recovery_timeout),
             BalancerStrategy::Weighted => self.pick_weighted(&backends, recovery_timeout),
             BalancerStrategy::Hash => self.pick_hash(&backends, ctx, tried, recovery_timeout),
         }
@@ -172,29 +176,30 @@ impl RoundRobin {
         // single pass, no allocation. sorting the candidates would rank the
         // failover order too, but it costs a Vec per selection - once per L4
         // connection and once per L7 request - and this path may not allocate.
-        // load is read before any is_available call, so scanning never burns a
-        // half-open probe on a backend this selection would not return.
+        // a backend is peeked, without the probe CAS, only when it would become
+        // the best: a dead backend's zero load must not win the ranking, and no
+        // half-open probe is burned on a backend this selection does not return.
         // strict `<` keeps the rotating start on ties, which is what spreads
         // equal-load backends instead of pinning index 0.
-        let mut best = start % len;
-        let mut best_load = backends[best].active_count();
-        for i in 1..len {
+        let mut best: Option<(usize, u64)> = None;
+        for i in 0..len {
             let idx = start.wrapping_add(i) % len;
             let load = backends[idx].active_count();
-            if load < best_load {
-                best = idx;
-                best_load = load;
+            if best.is_none_or(|(_, best_load)| load < best_load)
+                && backends[idx].may_be_available(recovery_timeout)
+            {
+                best = Some((idx, load));
             }
         }
+        let (best, _) = best?;
 
         if backends[best].is_available(recovery_timeout) {
             return Some(backends[best].address());
         }
 
-        // least-loaded is circuit-open. fall back to rotation order rather than
-        // re-ranking the rest by load: on the failover path availability beats
-        // picking the second-lightest, and it keeps one is_available call per
-        // backend without a scratch buffer.
+        // another selection won the probe or the circuit opened since the
+        // peek. rotation order rather than a re-rank: this is a race window,
+        // not the steady state.
         for i in 0..len {
             let idx = start.wrapping_add(i) % len;
             if idx == best {
@@ -205,6 +210,69 @@ impl RoundRobin {
             }
         }
         None
+    }
+
+    /// power of two choices: sample two distinct backends, take the lighter.
+    /// the pair comes from the mixed cursor step rather than adjacent slots:
+    /// adjacent pairs only ever compare neighbours, and the balance bound needs
+    /// independent picks.
+    fn pick_p2c(
+        &self,
+        backends: &[Arc<BackendState>],
+        recovery_timeout: Duration,
+    ) -> Option<SocketAddr> {
+        let len = backends.len();
+        if len == 1 {
+            return backends[0]
+                .is_available(recovery_timeout)
+                .then(|| backends[0].address());
+        }
+
+        let n = len as u64;
+        let live = |idx: usize| backends[idx].may_be_available(recovery_timeout);
+        let mut h = self.index.0.fetch_add(1, Ordering::Relaxed) as u64;
+
+        // a dead sample reads zero load and would win the comparison, handing
+        // the pick to its partner unexamined. redraw it instead, then walk on
+        // from the last draw once most of the pool looks down.
+        let mut draw = |other: Option<usize>| {
+            let mut idx = 0;
+            for _ in 0..P2C_DRAWS {
+                h = ring::fmix64(h);
+                idx = match other {
+                    None => (h % n) as usize,
+                    Some(a) => (a + 1 + (h % (n - 1)) as usize) % len,
+                };
+                if live(idx) {
+                    return Some(idx);
+                }
+            }
+            (1..len)
+                .map(|i| (idx + i) % len)
+                .find(|&i| Some(i) != other && live(i))
+        };
+        let a = draw(None)?;
+        let b = draw(Some(a));
+
+        // ties go to `a`, which is already uniform.
+        let pair = match b {
+            Some(b) if backends[b].active_count() < backends[a].active_count() => {
+                [Some(b), Some(a)]
+            }
+            _ => [Some(a), b],
+        };
+        for idx in pair.into_iter().flatten() {
+            if backends[idx].is_available(recovery_timeout) {
+                return Some(backends[idx].address());
+            }
+        }
+
+        // lost a probe race since the peek: rotation order, as in least_conn.
+        (1..len)
+            .map(|i| (a + i) % len)
+            .filter(|&idx| Some(idx) != b)
+            .find(|&idx| backends[idx].is_available(recovery_timeout))
+            .map(|idx| backends[idx].address())
     }
 
     /// weight-proportional selection: the step counter walks a repeating cycle of
@@ -569,6 +637,151 @@ mod tests {
             pool.record_failure(a.parse().unwrap());
         }
         assert!(rr.next_backend_any().is_none());
+    }
+
+    fn p2c_pool(n: u16, threshold: u32, recovery: Duration) -> (Arc<BackendPool>, RoundRobin) {
+        let pool = Arc::new(BackendPool::new(
+            "test".into(),
+            addrs(n),
+            threshold,
+            recovery,
+            KeepaliveConfig::default(),
+        ));
+        let rr = RoundRobin::with_strategy(Arc::clone(&pool), BalancerStrategy::P2c);
+        (pool, rr)
+    }
+
+    fn p2c_tally(rr: &RoundRobin, n: u16, picks: usize) -> Vec<u32> {
+        let a = addrs(n);
+        let mut counts = vec![0u32; a.len()];
+        for _ in 0..picks {
+            let got = rr
+                .next_backend_any()
+                .expect("a backend should be selectable");
+            counts[a.iter().position(|&x| x == got).unwrap()] += 1;
+        }
+        counts
+    }
+
+    #[test]
+    fn p2c_two_backends_always_takes_lighter() {
+        let (pool, rr) = p2c_pool(2, 3, LONG);
+        let _b0: Vec<_> = (0..3).map(|_| pool.get(0).track_active()).collect();
+        assert_eq!(p2c_tally(&rr, 2, 100), vec![0, 100]);
+    }
+
+    #[test]
+    fn p2c_heaviest_backend_never_wins() {
+        let (pool, rr) = p2c_pool(5, 3, LONG);
+        let _b2: Vec<_> = (0..4).map(|_| pool.get(2).track_active()).collect();
+        let counts = p2c_tally(&rr, 5, 10_000);
+        assert_eq!(counts[2], 0, "the heaviest loses every pairing: {counts:?}");
+        assert!(counts.iter().enumerate().all(|(i, &c)| i == 2 || c > 0));
+    }
+
+    /// backend 0 loses to both ring neighbours and beats both non-neighbours.
+    /// adjacent-pair sampling would never pick it; uniform pairs pick it in
+    /// 2 of the 10 pairs, so 20%.
+    #[test]
+    fn p2c_pairs_are_not_neighbours() {
+        let (pool, rr) = p2c_pool(5, 3, LONG);
+        let _b0: Vec<_> = (0..5).map(|_| pool.get(0).track_active()).collect();
+        let _b2: Vec<_> = (0..9).map(|_| pool.get(2).track_active()).collect();
+        let _b3: Vec<_> = (0..9).map(|_| pool.get(3).track_active()).collect();
+
+        let share = p2c_tally(&rr, 5, 10_000)[0];
+        assert!((1_800..=2_200).contains(&share), "backend 0 got {share}");
+    }
+
+    #[test]
+    fn p2c_idle_pool_spreads_evenly() {
+        let (_pool, rr) = p2c_pool(4, 3, LONG);
+        for c in p2c_tally(&rr, 4, 40_000) {
+            assert!((9_500..=10_500).contains(&c), "{c}");
+        }
+    }
+
+    #[test]
+    fn p2c_load_never_overrides_circuit() {
+        let (pool, rr) = p2c_pool(3, 1, LONG);
+        let a = addrs(3);
+        pool.record_failure(a[0]);
+        pool.record_failure(a[1]);
+        let _b2: Vec<_> = (0..9).map(|_| pool.get(2).track_active()).collect();
+
+        // includes pairs {0,1}, where the fallback walk has to reach backend 2
+        assert_eq!(p2c_tally(&rr, 3, 300), vec![0, 0, 300]);
+    }
+
+    #[test]
+    fn p2c_heavier_sample_keeps_its_probe() {
+        let (pool, rr) = p2c_pool(2, 1, Duration::ZERO);
+        let a = addrs(2);
+        pool.record_failure(a[0]);
+        let _b0: Vec<_> = (0..3).map(|_| pool.get(0).track_active()).collect();
+
+        assert_eq!(rr.next_backend_any(), Some(a[1]));
+        assert_eq!(
+            pool.get(0).circuit_state(),
+            CircuitState::Open,
+            "is_available must not run on the sample that was not returned"
+        );
+    }
+
+    /// a dead backend reads zero load. ranking it as lightest handed its pick
+    /// to rotation (least_conn) or to its pair partner unexamined (p2c), and
+    /// either way the loaded backend got a share it should not.
+    #[test]
+    fn open_circuit_does_not_hand_its_share_to_the_heavier_backend() {
+        for strategy in [BalancerStrategy::LeastConn, BalancerStrategy::P2c] {
+            let a = addrs(3);
+            let pool = Arc::new(BackendPool::new(
+                "test".into(),
+                a.clone(),
+                1,
+                LONG,
+                KeepaliveConfig::default(),
+            ));
+            let rr = RoundRobin::with_strategy(Arc::clone(&pool), strategy);
+            pool.record_failure(a[0]);
+            let _b1: Vec<_> = (0..5).map(|_| pool.get(1).track_active()).collect();
+            let _b2 = pool.get(2).track_active();
+
+            assert_eq!(p2c_tally(&rr, 3, 300), vec![0, 0, 300], "{strategy:?}");
+        }
+    }
+
+    #[test]
+    fn expired_open_circuit_still_gets_its_probe() {
+        for strategy in [BalancerStrategy::LeastConn, BalancerStrategy::P2c] {
+            let a = addrs(2);
+            let pool = Arc::new(BackendPool::new(
+                "test".into(),
+                a.clone(),
+                1,
+                Duration::ZERO,
+                KeepaliveConfig::default(),
+            ));
+            let rr = RoundRobin::with_strategy(Arc::clone(&pool), strategy);
+            pool.record_failure(a[0]);
+
+            assert_eq!(rr.next_backend_any(), Some(a[0]), "{strategy:?}");
+            assert_eq!(pool.get(0).circuit_state(), CircuitState::HalfOpen);
+        }
+    }
+
+    #[test]
+    fn p2c_single_and_all_unavailable() {
+        let (pool, rr) = p2c_pool(1, 1, LONG);
+        assert_eq!(p2c_tally(&rr, 1, 10), vec![10]);
+        pool.record_failure(addrs(1)[0]);
+        assert_eq!(rr.next_backend_any(), None);
+
+        let (pool, rr) = p2c_pool(3, 1, LONG);
+        for a in addrs(3) {
+            pool.record_failure(a);
+        }
+        assert_eq!(rr.next_backend_any(), None);
     }
 
     #[test]

@@ -68,8 +68,10 @@ fn threaded<F: Fn(u64) + Sync>(iters: u64, op: F) -> Duration {
     start.elapsed()
 }
 
-const STRATEGIES: [(&str, BalancerStrategy); 2] = [
+const STRATEGIES: [(&str, BalancerStrategy); 4] = [
     ("round_robin", BalancerStrategy::RoundRobin),
+    ("least_conn", BalancerStrategy::LeastConn),
+    ("p2c", BalancerStrategy::P2c),
     ("hash", BalancerStrategy::Hash),
 ];
 

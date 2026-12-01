@@ -145,10 +145,9 @@ impl BackendState {
             CircuitState::Closed => true,
             CircuitState::HalfOpen => false,
             CircuitState::Open => {
-                let elapsed =
-                    monotonic_millis().saturating_sub(self.open_since.load(Ordering::Relaxed));
-                if elapsed >= recovery_timeout.as_millis() as u64 {
-                    self.circuit
+                self.may_be_available(recovery_timeout)
+                    && self
+                        .circuit
                         .compare_exchange(
                             CircuitState::Open as u8,
                             CircuitState::HalfOpen as u8,
@@ -156,9 +155,19 @@ impl BackendState {
                             Ordering::Relaxed,
                         )
                         .is_ok()
-                } else {
-                    false
-                }
+            }
+        }
+    }
+
+    /// `is_available` without the probe CAS, for ranking candidates before
+    /// committing to one. an expired Open counts, so it can still win its probe.
+    pub fn may_be_available(&self, recovery_timeout: Duration) -> bool {
+        match self.circuit_state() {
+            CircuitState::Closed => true,
+            CircuitState::HalfOpen => false,
+            CircuitState::Open => {
+                monotonic_millis().saturating_sub(self.open_since.load(Ordering::Relaxed))
+                    >= recovery_timeout.as_millis() as u64
             }
         }
     }
